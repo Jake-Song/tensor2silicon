@@ -21,3 +21,5 @@ tensor_core_gemm_bf16/results/
 
 # Optional CUTLASS comparison build
 tensor_core_gemm/build-libraries/
+
+slide/
