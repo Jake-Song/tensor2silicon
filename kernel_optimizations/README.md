@@ -64,7 +64,11 @@ make cutlass CUTLASS_DIR=/path/to/cutlass       # 또는 export CUTLASS_DIR=...
 
 모든 커널은 M·N·K가 타일 크기의 배수라고 가정하며, 그렇지 않으면 실행 전에 건너뜁니다.
 
-## 측정 결과 (RTX 2080 SUPER, sm_75)
+## 측정 결과
+
+모든 결과는 기준 커널 대비 정확도 검사(`check` 열)를 통과했습니다. 아래 수치는 GPU마다 경향이 다르므로, 기법의 효과는 하드웨어와 구현 방식에 따라 달라집니다.
+
+### RTX 2080 SUPER (sm_75)
 
 2026-12-09 측정, nvcc 12.0, 드라이버 610.57, WSL2.
 이 GPU는 화면 출력도 맡고 있고 연속 실행하면 클럭이 내려갑니다. `all`로 한 번에 돌리면 뒤쪽 데모의 절대값이 20~40% 낮게 나옵니다.
@@ -109,15 +113,60 @@ SM당 블록 1개로 배열을 합할 때 ILP 1·2·4·8에서 89·155·267·430
 | K=512 | 21.20 | 23.96 (+13%) |
 | K=4096 | 24.03 | 25.61 (+7%) |
 
-K가 작을수록 타일당 k 반복이 적어 파이프라인 채우기·비우기의 비중이 커지므로, 이를 없애는 persistent kernel의 효과가 큽니다.
+이 GPU에서는 K가 작을수록 효과가 컸습니다. 타일당 k 반복이 적으면 파이프라인을 채우고 비우는 비중이 커지기 때문입니다. 하지만 A100에서는 같은 커널이 오히려 느렸습니다(아래).
 
-### 이 GPU에서 실행하지 못한 부분
+### A100-SXM4-40GB (sm_80, Colab)
 
-- **08 `cp.async`**, **CuTe sm80 구성**, **CUTLASS Sm80 구성**은 sm_80용으로 컴파일하고 SASS에서 `LDGSTS`·`DEPBAR`와 `HMMA.16816`을 확인했습니다. 실행은 하지 않았습니다.
+2026-12-09 측정, CUDA 13.0, 드라이버 580.82.07, 커밋 `2f0acda`, CUTLASS v4.0.0. `./build/kernel_opts all`을 한 번에 실행한 결과입니다.
+전체 로그: [results/a100-sxm4-40gb-2026-12-09.log](results/a100-sxm4-40gb-2026-12-09.log).
+FP16 Tensor Core 피크는 312 TFLOPS, FP32 SIMT 피크는 19.5 TFLOPS입니다.
+
+01~05는 RTX 2080 SUPER와 같은 경향입니다.
+- **01 Coalescing**: naive SGEMM 2048³에서 59.1 ms → 4.8 ms(12배)
+- **03 Register tiling**: SGEMM 4096³에서 SMEM tile 5.40 → reg tile 8×8 13.93 TFLOPS
+- **04 ILP**: ILP 1·8에서 124·641 GB/s
+- **05 Occupancy**: `MIN_BLOCKS=3`에서 spill이 생겨 13.92 → 8.72 TFLOPS로 느려짐
+
+**06~09 HGEMM 4096³**
+
+| 커널 | ms | TFLOPS |
+|---|---|---|
+| CUDA core FMA, FP16→FP32 (06 기준) | 8.50 | 16.17 |
+| Tensor Core `mma.sync`, SMEM 1개 (06) | 1.14 | 120.14 |
+| double buffering (07) | 0.96 | 143.61 |
+| `cp.async` 2-stage (08) | 0.89 | 154.10 |
+| `cp.async` 3-stage (08) | 0.86 | 159.63 |
+| `cp.async` 4-stage (08) | 0.86 | 159.50 |
+| warp specialization 3-stage (09) | 1.13 | 121.59 |
+| CuTe sm80, `cp.async` 3-stage (`cutlass/02`) | 0.92 | 149.00 |
+| CUTLASS `device::Gemm` Sm75 2-stage (`cutlass/01`) | 0.79 | 173.54 |
+| CUTLASS `device::Gemm` Sm80 `cp.async` 3-stage (`cutlass/01`) | 0.53 | 259.51 |
+
+**10 Persistent**
+
+| M=N=4096 | 타일당 블록 1개 | persistent (grid 216) |
+|---|---|---|
+| K=128 | 72.44 TFLOPS | 67.65 TFLOPS (−7%) |
+| K=512 | 121.14 | 90.88 (−25%) |
+| K=4096 | 143.27 | 138.98 (−3%) |
+
+### 두 GPU의 결과가 다른 기법
+
+- **09 Warp specialization**: RTX 2080 SUPER에서는 07보다 28% 빨랐지만, A100에서는 07보다 15%, 08보다 24% 느립니다.
+  - 이 구현의 producer warp는 레지스터를 거쳐 복사합니다. A100에서는 모든 warp가 `cp.async`로 복사하는 08이 더 낫습니다.
+  - 블록이 384 스레드라서 A100에서는 SM당 블록 1개(occupancy 18%)만 올라갑니다. 07은 SM당 2개(25%)입니다.
+  - producer가 `cp.async`나 TMA(11)를 쓰도록 바꾸는 것이 다음 단계입니다.
+- **10 Persistent kernel**: RTX 2080 SUPER에서는 7~22% 빨랐지만, A100에서는 모든 K에서 느립니다. 원인은 아직 분석하지 않았습니다.
+  - 후보 1: 정적 round-robin 순서 때문에 동시에 실행되는 블록들이 서로 다른 타일 행을 읽어 L2 재사용이 줄어드는 것
+  - 후보 2: SM당 2개 블록이 같은 순서로 진행하는 것
+  - 이 구현만으로는 persistent kernel 자체가 빠르다고 일반화할 수 없습니다.
+
+### 아직 실행하지 못한 부분
+
 - **11 TMA**는 sm_90용으로 컴파일하고 SASS에서 `UTMALDG.2D`, `SYNCS.*`(mbarrier), `HMMA.16816`을 확인했습니다. 실행은 하지 않았습니다.
 - **`cutlass/03_hopper_tma_ws`**는 sm_90a로 컴파일하고 SASS에서 `HGMMA.64x128x16`, `UTMALDG.3D.MULTICAST`, `USETMAXREG`(setmaxnreg)를 확인했습니다. 실행은 하지 않았습니다.
 
-A100이나 H100에서 `./build/kernel_opts 08 09 11`과 `make run-cutlass`를 실행하면 정확도 검사(`check` 열)와 함께 확인할 수 있습니다.
+H100에서 `./build/kernel_opts 11`과 `./build/hopper_tma_ws`를 실행하면 확인할 수 있습니다.
 
 ## 기법별 핵심
 
@@ -129,8 +178,8 @@ A100이나 H100에서 `./build/kernel_opts 08 09 11`과 `make run-cutlass`를 �
 - **Tensor Core**: `ldmatrix.x4`가 8×8 행렬 4개를 mma fragment 배치로 읽어 오고, `mma.sync.m16n8k16`이 warp 단위로 16×8×16을 계산합니다. sm_75에서는 같은 fragment를 `m16n8k8` 두 개로 나눠 실행합니다([common.cuh](common.cuh)).
 - **Double buffering**: 다음 타일의 global load를 먼저 발행하고 현재 버퍼로 계산한 뒤 다른 버퍼에 저장합니다. 이렇게 하면 barrier가 반복당 1개로 줄어듭니다.
 - **`cp.async`**: global → SMEM 복사가 레지스터를 거치지 않습니다. `commit_group`/`wait_group<S-2>`로 S-1개 타일을 미리 요청해 둡니다.
-- **Warp specialization**: 복사 warp와 계산 warp를 나눠, 계산 warp의 명령 흐름에는 `ldmatrix`와 `mma`만 남깁니다. stage마다 FULL/EMPTY barrier 한 쌍을 두고 `bar.arrive`(기다리지 않음)와 `bar.sync`(기다림)로 신호합니다.
-- **Persistent kernel**: 상주 가능한 만큼만 블록을 띄워 블록이 타일을 순회하게 합니다. 이 구현은 (tile, k) 반복을 이어서, 타일 경계에서도 다음 타일의 첫 k 슬라이스를 미리 load합니다.
+- **Warp specialization**: 복사 warp와 계산 warp를 나눠, 계산 warp의 명령 흐름에는 `ldmatrix`와 `mma`만 남깁니다. stage마다 FULL/EMPTY barrier 한 쌍을 두고 `bar.arrive`(기다리지 않음)와 `bar.sync`(기다림)로 신호합니다. 효과는 복사 방식에 달려 있습니다. 이 구현처럼 producer가 레지스터를 거쳐 복사하면 A100에서는 `cp.async`보다 느립니다.
+- **Persistent kernel**: 상주 가능한 만큼만 블록을 띄워 블록이 타일을 순회하게 합니다. 이 구현은 (tile, k) 반복을 이어서, 타일 경계에서도 다음 타일의 첫 k 슬라이스를 미리 load합니다. 타일 순서와 스케줄에 따라 오히려 느려질 수 있습니다(A100 결과 참고).
 - **TMA**: 호스트에서 만든 tensor map(`cuTensorMapEncodeTiled`)을 가지고 스레드 하나가 명령 하나로 2D box를 복사합니다. 완료는 `mbarrier`의 transaction count로 받습니다. SWIZZLE_128B 배치와 같은 XOR로 `ldmatrix` 주소를 계산하면 bank 충돌이 없습니다.
 
 A100 TF32로 같은 과정을 더 깊게(swizzle, fragment double buffering, epilogue 최적화) 다룬 구현은 [../tensor_core_gemm](../tensor_core_gemm/README.md)에 있습니다.
