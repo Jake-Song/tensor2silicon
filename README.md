@@ -137,6 +137,13 @@ WMMA에서 시작해 SMEM 타일링·비동기 복사·fragment 로드·주소 �
 - [실행 방법·검증·실측 결과](tensor_core_gemm_bf16/README.md)
 - [저장 결과 분석 및 G4 재실행 노트북](notebooks/tensor_core_gemm_bf16_g4.ipynb)
 
+## GPU 커널 최적화 기법별 구현 (CUDA C++, CUTLASS)
+
+Memory coalescing, SMEM tiling, register tiling, ILP, occupancy, Tensor Core MMA, double buffering, `cp.async`, warp specialization, persistent kernel, TMA를 기법 하나당 커널 하나로 구현합니다.
+각 데모는 기법을 적용하기 전과 후를 같은 입력으로 실행해 정확도와 시간을 비교합니다. CUTLASS `device::Gemm`, CuTe, Hopper `CollectiveBuilder` 예제도 함께 있습니다.
+
+- [기법별 설명·실행 방법·RTX 2080 SUPER 측정 결과](kernel_optimizations/README.md)
+
 ## 학습 문서
 
 ### 2주차: 모델에서 실리콘까지
